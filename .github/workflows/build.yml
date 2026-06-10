@@ -1,0 +1,108 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: |
+          for i in 1 2 3; do
+            echo "npm ci attempt $i/3 ..."
+            npm ci && exit 0
+            [ $i -lt 3 ] && { echo "::warning::npm ci failed, retrying in 15s..."; sleep 15; } || exit 1
+          done
+
+      - run: npm run typecheck
+
+      - run: npx eslint src/
+
+      - run: npx vitest run
+
+      - run: npm run build
+
+      - name: Create webui.zip
+        working-directory: dist
+        run: zip -r ../webui.zip .
+
+      - name: Build release body
+        run: |
+          awk '/^## \[/{c++} c==1' CHANGELOG.md > release_body.md
+
+      - name: Release
+        id: release-create
+        continue-on-error: true
+        uses: softprops/action-gh-release@v3
+        with:
+          files: webui.zip
+          body_path: release_body.md
+          draft: true
+
+      - name: Retry Release (1/2)
+        id: release-create-r1
+        if: steps.release-create.outcome == 'failure'
+        continue-on-error: true
+        uses: softprops/action-gh-release@v3
+        with:
+          files: webui.zip
+          body_path: release_body.md
+          draft: true
+
+      - name: Retry Release (2/2)
+        if: steps.release-create-r1.outcome == 'failure'
+        uses: softprops/action-gh-release@v3
+        with:
+          files: webui.zip
+          body_path: release_body.md
+          draft: true
+
+  publish:
+    name: Publish release
+    needs: [build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Un-draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in 1 2 3; do
+            echo "Un-drafting release attempt $i/3 ..."
+            gh release edit "${{ github.ref_name }}" \
+              --draft=false --latest --repo "${{ github.repository }}" && exit 0
+            [ $i -lt 3 ] && { echo "::warning::Un-draft failed, retrying in 15s..."; sleep 15; } || exit 1
+          done
+
+  cleanup:
+    name: Cleanup failed release
+    needs: [build]
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Delete draft release and tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in 1 2 3; do
+            echo "Deleting release attempt $i/3 ..."
+            gh release delete "${{ github.ref_name }}" \
+              --yes --cleanup-tag --repo "${{ github.repository }}" && exit 0
+            [ $i -lt 3 ] && { echo "::warning::Delete failed, retrying in 10s..."; sleep 10; } || true
+          done
